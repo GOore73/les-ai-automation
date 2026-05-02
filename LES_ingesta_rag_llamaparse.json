@@ -1,0 +1,430 @@
+{
+  "name": "LES - Ingesta RAG con LlamaParse",
+  "nodes": [
+    {
+      "parameters": {
+        "content": "## 🚀 INICIO Y LECTURA\nTrigger manual + listado de PDFs\ndesde la carpeta LES-Knowledge-Base\nen Google Drive.\nSe itera un archivo a la vez.",
+        "height": 220,
+        "width": 480,
+        "color": 0
+      },
+      "id": "sticky-01",
+      "name": "Sticky Note 1",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [140, 155]
+    },
+    {
+      "parameters": {
+        "content": "## 🔄 LOOP\nProcesa un PDF\npor iteración.\nFin: cuando no\nquedan archivos.",
+        "height": 220,
+        "width": 210,
+        "color": 1
+      },
+      "id": "sticky-02",
+      "name": "Sticky Note 2",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [640, 155]
+    },
+    {
+      "parameters": {
+        "content": "## 📑 PARSING + 🌐 TRADUCCIÓN\n1. Descarga binario del PDF desde Drive\n2. Sube a LlamaParse (devuelve job_id)\n3. Espera 45s el procesamiento async\n4. Recupera el Markdown estructurado\n5. Traduce al español si está en inglés (GPT-4o)\n\nBase de conocimiento unificada en castellano.",
+        "height": 220,
+        "width": 1420,
+        "color": 4
+      },
+      "id": "sticky-03",
+      "name": "Sticky Note 3",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [860, 155]
+    },
+    {
+      "parameters": {
+        "content": "## ✂️ CHUNKING + 🧠 EMBEDDINGS + 🗄️ INDEXACIÓN\nChunking structure-aware por encabezados Markdown.\nCap: 2000 chars (~500 tokens) con overlap de 300 chars.\nEmbeddings con Jina AI multilingual (768 dims).\nUpsert en Pinecone namespace les-clinico.",
+        "height": 220,
+        "width": 940,
+        "color": 3
+      },
+      "id": "sticky-04",
+      "name": "Sticky Note 4",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [2300, 155]
+    },
+    {
+      "parameters": {},
+      "id": "ing-trigger",
+      "name": "Trigger Manual Ingesta",
+      "type": "n8n-nodes-base.manualTrigger",
+      "typeVersion": 1,
+      "position": [200, 300]
+    },
+    {
+      "parameters": {
+        "resource": "fileFolder",
+        "operation": "search",
+        "queryString": "",
+        "returnAll": true,
+        "filter": {
+          "driveId": {
+            "__rl": true,
+            "value": "My Drive",
+            "mode": "list",
+            "cachedResultName": "My Drive"
+          },
+          "folderId": {
+            "__rl": true,
+            "value": "1oXpGTxBvcIpN6DEFiWxnwlYeCqmORLRd",
+            "mode": "id"
+          },
+          "whatToSearch": "files",
+          "mimeType": "application/pdf"
+        },
+        "options": {}
+      },
+      "id": "ing-gd-list",
+      "name": "Google Drive Listar PDFs",
+      "type": "n8n-nodes-base.googleDrive",
+      "typeVersion": 3,
+      "position": [420, 300],
+      "credentials": {
+        "googleDriveOAuth2Api": {
+          "id": "",
+          "name": "Google Drive account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "batchSize": 1,
+        "options": {}
+      },
+      "id": "ing-loop",
+      "name": "Loop por Documento",
+      "type": "n8n-nodes-base.splitInBatches",
+      "typeVersion": 3,
+      "position": [640, 300]
+    },
+    {
+      "parameters": {
+        "resource": "file",
+        "operation": "download",
+        "fileId": {
+          "__rl": true,
+          "value": "={{ $json.id }}",
+          "mode": "id"
+        },
+        "options": {}
+      },
+      "id": "ing-gd-download",
+      "name": "Google Drive Descargar PDF",
+      "type": "n8n-nodes-base.googleDrive",
+      "typeVersion": 3,
+      "position": [860, 300],
+      "credentials": {
+        "googleDriveOAuth2Api": {
+          "id": "",
+          "name": "Google Drive account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://api.cloud.llamaindex.ai/api/parsing/upload",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendBody": true,
+        "contentType": "multipart-form-data",
+        "bodyParameters": {
+          "parameters": [
+            {
+              "parameterType": "formBinaryData",
+              "name": "file",
+              "inputDataFieldName": "data"
+            }
+          ]
+        },
+        "options": {
+          "timeout": 30000
+        }
+      },
+      "id": "ing-llama-upload",
+      "name": "LlamaParse Upload PDF",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [1080, 300],
+      "credentials": {
+        "httpHeaderAuth": {
+          "id": "",
+          "name": "LlamaCloud"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "jsCode": "// ============================================================\n// ESPERA ASYNC + EXTRACCIÓN DE JOB ID\n// ------------------------------------------------------------\n// Entrada: respuesta de LlamaParse con job_id y status PENDING\n// Proceso: espera 45 segundos para que LlamaParse procese el PDF\n//          (LlamaParse es asíncrono: primero acepta el trabajo,\n//           luego lo procesa y recién entonces el resultado está listo)\n// Salida: job_id para consultar el resultado + nombre del archivo\n// ============================================================\n\nconst uploadResponse = $input.first().json;\nconst jobId = uploadResponse.id;\n\n// Validar que LlamaParse aceptó el trabajo\nif (!jobId) {\n  throw new Error('LlamaParse no devolvió job ID. Respuesta: ' + JSON.stringify(uploadResponse));\n}\n\n// Intentar recuperar el nombre del archivo del contexto del loop\nlet fileName = 'documento-les';\ntry {\n  // Google Drive download preserva el JSON del nodo list (id, name, mimeType)\n  const driveData = $('Google Drive Descargar PDF').first().json;\n  fileName = driveData.name || driveData.originalFilename || `documento-${jobId.slice(0, 8)}`;\n} catch(e) {\n  fileName = `documento-${jobId.slice(0, 8)}`;\n}\n\n// Generar ID de fuente limpio (sin extensión, sin espacios)\nconst sourceId = fileName\n  .replace(/\\.pdf$/i, '')\n  .replace(/\\s+/g, '-')\n  .replace(/[^a-zA-Z0-9-_]/g, '')\n  .toLowerCase()\n  .slice(0, 50);\n\n// Espera de 45 segundos para documentos de tamaño normal (~10-30 páginas)\n// Para documentos más largos, aumentar este valor\nawait new Promise(resolve => setTimeout(resolve, 45000));\n\nreturn [{\n  json: {\n    job_id: jobId,\n    file_name: fileName,\n    source_id: sourceId,\n    upload_status: uploadResponse.status\n  }\n}];"
+      },
+      "id": "ing-code-wait",
+      "name": "Esperar Procesamiento LlamaParse",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1300, 300]
+    },
+    {
+      "parameters": {
+        "method": "GET",
+        "url": "=https://api.cloud.llamaindex.ai/api/parsing/job/{{ $json.job_id }}/result/markdown",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "options": {
+          "timeout": 30000
+        }
+      },
+      "id": "ing-llama-result",
+      "name": "LlamaParse Obtener Resultado",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [1520, 300],
+      "credentials": {
+        "httpHeaderAuth": {
+          "id": "",
+          "name": "LlamaCloud"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "jsCode": "// ============================================================\n// PREPARAR TRADUCCIÓN (CONDICIONAL)\n// ------------------------------------------------------------\n// Entrada: Markdown de LlamaParse + nombre del archivo\n// Proceso: detecta si el archivo es inglés por convención de nombre\n//          → si el nombre contiene '(EN)' activa traducción vía OpenRouter\n//          → sino marca necesita_traduccion: false y pasa el markdown tal cual\n// Salida: markdown_original + flag necesita_traduccion + payload opcional\n// ============================================================\n\nconst llamaResult = $input.first().json;\nconst markdown = llamaResult.markdown;\n\nif (!markdown) {\n  throw new Error('No se recibió contenido Markdown de LlamaParse');\n}\n\n// Leer nombre del archivo desde el nodo de espera\nconst waitData = $('Esperar Procesamiento LlamaParse').first().json;\nconst fileName = waitData.file_name || '';\n\n// Convención: archivos con '(EN)' en el nombre están en inglés y requieren traducción\nconst necesitaTraduccion = fileName.includes('(EN)');\n\nconst result = {\n  markdown_original: markdown,\n  necesita_traduccion: necesitaTraduccion,\n  file_name: fileName\n};\n\n// Solo construir el payload de OpenRouter si realmente se va a traducir\nif (necesitaTraduccion) {\n  result.openrouter_payload = {\n    model: 'openai/gpt-4o',\n    messages: [\n      {\n        role: 'system',\n        content: 'Eres un traductor médico especializado. Traduce el siguiente documento clínico del inglés al español conservando exactamente la estructura Markdown (# ## ### listas guiones) y la terminología médica precisa. Responde únicamente con el texto Markdown traducido, sin comentarios adicionales.'\n      },\n      {\n        role: 'user',\n        content: markdown\n      }\n    ],\n    max_tokens: 16000,\n    temperature: 0.1\n  };\n}\n\nreturn [{ json: result }];"
+      },
+      "id": "ing-code-traduccion",
+      "name": "Preparar prompt traducción",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1740, 300]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "string": [
+            {
+              "value1": "={{ $json.file_name }}",
+              "operation": "contains",
+              "value2": "(EN)"
+            }
+          ]
+        }
+      },
+      "id": "ing-if-translate",
+      "name": "¿Necesita traducción?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 1,
+      "position": [1960, 300]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://openrouter.ai/api/v1/chat/completions",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ $json.openrouter_payload }}",
+        "options": {
+          "timeout": 120000
+        }
+      },
+      "id": "ing-traducir",
+      "name": "Traducir a Español",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [2100, 160],
+      "credentials": {
+        "httpHeaderAuth": {
+          "id": "",
+          "name": "OpenRouter"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "jsCode": "// ============================================================\n// CHUNKING STRUCTURE-AWARE + PREPARACIÓN PARA JINA\n// ------------------------------------------------------------\n// Entrada: Markdown estructurado de LlamaParse\n//          (LlamaParse usa #, ##, ### para jerarquía de secciones)\n// Proceso:\n//   1. Infiere la categoría clínica desde el nombre del archivo PDF\n//   2. Divide el documento por encabezados (structure-aware)\n//   3. Aplica cap de 2000 chars (~500 tokens) por chunk\n//   4. Si una sección supera el cap, la subdivide con overlap\n//      de 300 chars (~80 tokens) para no perder contexto en bordes\n//   5. Descarta chunks menores a 150 chars (demasiado vagos)\n// Salida: array de chunks con categoria correcta + payload batch para Jina AI\n// ============================================================\n\n// Determinar origen del Markdown según si hubo traducción o no:\n// - Camino con traducción: input viene de OpenRouter → choices[0].message.content\n// - Camino sin traducción: input viene del nodo de preparación → markdown_original\nconst inputData = $input.first().json;\nconst waitData = $('Esperar Procesamiento LlamaParse').first().json;\n\nconst markdownContent = inputData.choices\n  ? inputData.choices[0].message.content   // vino del traductor OpenRouter\n  : inputData.markdown_original;            // vino directo, sin traducción\n\nconst sourceId = waitData.source_id;\nconst fileName = waitData.file_name;\n\nif (!markdownContent) {\n  throw new Error('No se recibió Markdown. Revisar nodo de preparación o traducción. job_id: ' + waitData.job_id);\n}\n\n// ------------------------------------------------------------\n// INFERENCIA DE CATEGORÍA DESDE EL NOMBRE DEL ARCHIVO\n// Mapea keywords del nombre del PDF a las categorías de Pinecone\n// que usa el workflow de diagnóstico y el de monitoreo para filtrar\n// ------------------------------------------------------------\nconst inferirCategoria = (nombre) => {\n  const n = nombre.toLowerCase();\n  // 1. Monitoreo/tratamiento — se evalúa PRIMERO porque docs de tratamiento ACR\n  //    también tienen 'acr' y se clasificarían mal si el orden fuera inverso\n  if (/monitor|farmaco|f\\u00e1rmaco|adverso|medicament|hcq|hidroxicloroquina|azatioprina|mmf|micofenolato|corticoid|belimumab|toxicidad|tratamiento|cardiometabol/.test(n)) return 'monitoreo-efectos-adversos';\n  // 2. Biomarcadores\n  if (/biomark|laborator|analito|serol/.test(n)) return 'biomarcadores';\n  // 3. Criterios de clasificación — cualquier doc EULAR o ACR que no cayó en monitoreo\n  //    Cubre: 'eular', 'acr', 'criteria', 'classif', 'criterio', 'clasificaci', 'diagnostic'\n  if (/eular|acr|criteria|classif|criterio|clasificaci|diagnostic/.test(n)) return 'criterios-clasificacion';\n  return 'documento-clinico'; // fallback\n};\n\nconst categoriaDoc = inferirCategoria(fileName);\n\n// Parámetros de chunking\nconst MAX_CHARS = 2000;    // ~500 tokens — límite óptimo para recuperación semántica\nconst OVERLAP_CHARS = 300; // ~80 tokens — solapamiento para no perder contexto en cortes\nconst MIN_CHARS = 150;     // chunks más cortos son demasiado vagos para recuperación útil\n\nconst chunks = [];\nlet chunkIndex = 0;\n\n// Función que guarda un chunk, aplicando subdivisión si supera el cap\nconst guardarChunk = (titulo, lineasContenido, idx) => {\n  const texto = lineasContenido.join('\\n').trim();\n  if (texto.length < MIN_CHARS) return; // descartar fragmentos muy cortos\n\n  // Prefijo con el título de sección para mejorar recuperación semántica\n  const textoCompleto = `[Sección: ${titulo}]\\n${texto}`;\n\n  if (textoCompleto.length <= MAX_CHARS) {\n    // La sección entra en un solo chunk\n    chunks.push({\n      id: `${sourceId}-${String(idx).padStart(3, '0')}`,\n      texto: textoCompleto,\n      source: sourceId,\n      file_name: fileName,\n      categoria: categoriaDoc,\n      titulo_seccion: titulo\n    });\n  } else {\n    // La sección es demasiado larga: subdividir con overlap\n    let inicio = 0;\n    let parte = 1;\n    while (inicio < textoCompleto.length) {\n      const fin = Math.min(inicio + MAX_CHARS, textoCompleto.length);\n      const subTexto = textoCompleto.slice(inicio, fin);\n      chunks.push({\n        id: `${sourceId}-${String(idx).padStart(3, '0')}-p${parte}`,\n        texto: subTexto,\n        source: sourceId,\n        file_name: fileName,\n        categoria: categoriaDoc,\n        titulo_seccion: `${titulo} (parte ${parte})`\n      });\n      if (fin === textoCompleto.length) break;\n      inicio = fin - OVERLAP_CHARS; // retroceder para generar overlap\n      parte++;\n    }\n  }\n};\n\n// Recorrer el Markdown línea por línea, dividiendo por encabezados\nconst lineas = markdownContent.split('\\n');\nlet tituloActual = 'Introducción';\nlet contenidoActual = [];\n\nfor (const linea of lineas) {\n  if (/^#{1,3}\\s/.test(linea)) {\n    // Nueva sección detectada: guardar la anterior\n    if (contenidoActual.length > 0) {\n      guardarChunk(tituloActual, contenidoActual, chunkIndex++);\n      contenidoActual = [];\n    }\n    tituloActual = linea.replace(/^#+\\s+/, '').trim();\n  } else if (linea.trim()) {\n    contenidoActual.push(linea);\n  }\n}\n// Guardar última sección\nif (contenidoActual.length > 0) {\n  guardarChunk(tituloActual, contenidoActual, chunkIndex++);\n}\n\n// Construir payload batch para Jina AI\nconst jinaPayload = {\n  model: 'jina-embeddings-v2-base-es',\n  input: chunks.map(c => c.texto)\n};\n\nreturn [{\n  json: {\n    chunks,\n    jina_payload: jinaPayload,\n    total_chunks: chunks.length,\n    source_id: sourceId,\n    file_name: fileName,\n    categoria_inferida: categoriaDoc\n  }\n}];"
+      },
+      "id": "ing-code-chunk",
+      "name": "Chunking y preparar Jina",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [2300, 300]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://api.jina.ai/v1/embeddings",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ $json.jina_payload }}",
+        "options": {
+          "timeout": 60000
+        }
+      },
+      "id": "ing-jina-embed",
+      "name": "Jina Embed Chunks",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [2520, 300],
+      "credentials": {
+        "httpHeaderAuth": {
+          "id": "",
+          "name": "Jina AI"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "jsCode": "// ============================================================\n// FORMATEAR PAYLOAD PARA PINECONE UPSERT\n// ------------------------------------------------------------\n// Entrada: respuesta de Jina con array de embeddings\n//          + chunks del nodo anterior (via referencia por nombre)\n// Proceso: combina cada chunk con su vector de embedding\n//          Jina devuelve los embeddings en el mismo orden que el input\n//          pero se ordena por index por seguridad\n// Salida: payload listo para upsert en Pinecone\n//         namespace: les-clinico (mismo que los chunks manuales)\n// ============================================================\n\nconst jinaResponse = $input.first().json;\nconst chunkData = $('Chunking y preparar Jina').first().json;\n\nconst embeddings = jinaResponse.data;\nconst chunks = chunkData.chunks;\n\nif (!embeddings || embeddings.length !== chunks.length) {\n  throw new Error(`Mismatch entre chunks (${chunks.length}) y embeddings (${embeddings?.length}). Archivo: ${chunkData.file_name}`);\n}\n\n// Ordenar embeddings por índice (Jina puede devolverlos en cualquier orden)\nconst embeddingsSorted = [...embeddings].sort((a, b) => a.index - b.index);\n\n// Construir vectores para Pinecone con metadata enriquecida\nconst vectors = chunks.map((chunk, i) => ({\n  id: chunk.id,\n  values: embeddingsSorted[i].embedding,\n  metadata: {\n    text: chunk.texto,\n    source: chunk.source,\n    file_name: chunk.file_name,\n    categoria: chunk.categoria,\n    titulo_seccion: chunk.titulo_seccion\n  }\n}));\n\nreturn [{\n  json: {\n    pinecone_upsert_payload: {\n      vectors,\n      namespace: 'les-clinico'\n    },\n    total_vectors: vectors.length,\n    source_id: chunkData.source_id,\n    file_name: chunkData.file_name\n  }\n}];"
+      },
+      "id": "ing-code-pinecone",
+      "name": "Formatear payload Pinecone",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [2740, 300]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://les-knowledge-base-v082p3h.svc.aped-4627-b74a.pinecone.io/vectors/upsert",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ $json.pinecone_upsert_payload }}",
+        "options": {
+          "timeout": 30000
+        }
+      },
+      "id": "ing-pinecone-upsert",
+      "name": "Pinecone Upsert Vectores",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [2960, 300],
+      "credentials": {
+        "httpHeaderAuth": {
+          "id": "",
+          "name": "Pinecone LES"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "assignments": {
+          "assignments": [
+            {
+              "id": "done-msg",
+              "name": "mensaje",
+              "value": "Ingesta completada. Todos los PDFs fueron procesados e indexados en Pinecone.",
+              "type": "string"
+            },
+            {
+              "id": "done-ts",
+              "name": "timestamp",
+              "value": "={{ new Date().toISOString() }}",
+              "type": "string"
+            }
+          ]
+        },
+        "options": {}
+      },
+      "id": "ing-done",
+      "name": "Ingesta Completada",
+      "type": "n8n-nodes-base.set",
+      "typeVersion": 3.4,
+      "position": [640, 520]
+    }
+  ],
+  "connections": {
+    "Trigger Manual Ingesta": {
+      "main": [
+        [{ "node": "Google Drive Listar PDFs", "type": "main", "index": 0 }]
+      ]
+    },
+    "Google Drive Listar PDFs": {
+      "main": [
+        [{ "node": "Loop por Documento", "type": "main", "index": 0 }]
+      ]
+    },
+    "Loop por Documento": {
+      "main": [
+        [{ "node": "Ingesta Completada", "type": "main", "index": 0 }],
+        [{ "node": "Google Drive Descargar PDF", "type": "main", "index": 0 }]
+      ]
+    },
+    "Google Drive Descargar PDF": {
+      "main": [
+        [{ "node": "LlamaParse Upload PDF", "type": "main", "index": 0 }]
+      ]
+    },
+    "LlamaParse Upload PDF": {
+      "main": [
+        [{ "node": "Esperar Procesamiento LlamaParse", "type": "main", "index": 0 }]
+      ]
+    },
+    "Esperar Procesamiento LlamaParse": {
+      "main": [
+        [{ "node": "LlamaParse Obtener Resultado", "type": "main", "index": 0 }]
+      ]
+    },
+    "LlamaParse Obtener Resultado": {
+      "main": [
+        [{ "node": "Preparar prompt traducción", "type": "main", "index": 0 }]
+      ]
+    },
+    "Preparar prompt traducción": {
+      "main": [
+        [{ "node": "¿Necesita traducción?", "type": "main", "index": 0 }]
+      ]
+    },
+    "¿Necesita traducción?": {
+      "main": [
+        [{ "node": "Traducir a Español", "type": "main", "index": 0 }],
+        [{ "node": "Chunking y preparar Jina", "type": "main", "index": 0 }]
+      ]
+    },
+    "Traducir a Español": {
+      "main": [
+        [{ "node": "Chunking y preparar Jina", "type": "main", "index": 0 }]
+      ]
+    },
+    "Chunking y preparar Jina": {
+      "main": [
+        [{ "node": "Jina Embed Chunks", "type": "main", "index": 0 }]
+      ]
+    },
+    "Jina Embed Chunks": {
+      "main": [
+        [{ "node": "Formatear payload Pinecone", "type": "main", "index": 0 }]
+      ]
+    },
+    "Formatear payload Pinecone": {
+      "main": [
+        [{ "node": "Pinecone Upsert Vectores", "type": "main", "index": 0 }]
+      ]
+    },
+    "Pinecone Upsert Vectores": {
+      "main": [
+        [{ "node": "Loop por Documento", "type": "main", "index": 0 }]
+      ]
+    }
+  },
+  "active": false,
+  "settings": {
+    "executionOrder": "v1"
+  },
+  "meta": {
+    "templateCredsSetupCompleted": false
+  },
+  "pinData": {}
+}

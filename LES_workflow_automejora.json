@@ -1,0 +1,170 @@
+{
+  "name": "LES - Auto-mejora Semanal",
+  "nodes": [
+    {
+      "parameters": {
+        "content": "## ⏰ TRIGGER SEMANAL\nCron: lunes 07:00 AM\nLee ejecuciones de los últimos 7 días\ndesde PostgreSQL Neon.\nTambién ejecutable manualmente.",
+        "height": 200, "width": 240, "color": 0
+      },
+      "id": "sticky-am-01", "name": "Sticky Note 1",
+      "type": "n8n-nodes-base.stickyNote", "typeVersion": 1,
+      "position": [140, 155]
+    },
+    {
+      "parameters": {
+        "content": "## 📊 LECTURA DE DATOS\nConsulta las dos tablas de ejecuciones:\n- Diagnósticos (con decisiones HITL)\n- Monitorizaciones\nCalcula métricas de calidad del sistema.",
+        "height": 200, "width": 280, "color": 4
+      },
+      "id": "sticky-am-02", "name": "Sticky Note 2",
+      "type": "n8n-nodes-base.stickyNote", "typeVersion": 1,
+      "position": [380, 155]
+    },
+    {
+      "parameters": {
+        "content": "## 🤖 ANÁLISIS LLM\nGPT-4o recibe las métricas agregadas\ny genera un reporte narrativo de calidad:\n- Patrones detectados\n- Concordancia médico/modelo\n- Recomendaciones de mejora\nSe guarda en PostgreSQL.",
+        "height": 200, "width": 560, "color": 1
+      },
+      "id": "sticky-am-03", "name": "Sticky Note 3",
+      "type": "n8n-nodes-base.stickyNote", "typeVersion": 1,
+      "position": [660, 155]
+    },
+    {
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "weeks",
+              "triggerAtDay": [1],
+              "triggerAtHour": 7
+            }
+          ]
+        }
+      },
+      "id": "node-am-cron", "name": "Cron Semanal",
+      "type": "n8n-nodes-base.scheduleTrigger", "typeVersion": 1.2,
+      "position": [200, 300]
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT\n  COUNT(*) AS total_diagnosticos,\n  COUNT(*) FILTER (WHERE nivel_probabilidad = 'ALTO') AS casos_alto,\n  COUNT(*) FILTER (WHERE nivel_probabilidad = 'MEDIO') AS casos_medio,\n  COUNT(*) FILTER (WHERE nivel_probabilidad = 'BAJO') AS casos_bajo,\n  COUNT(*) FILTER (WHERE requiere_revision_medica = TRUE) AS total_hitl,\n  COUNT(*) FILTER (WHERE hitl_decision IS NOT NULL) AS hitl_revisados,\n  COUNT(*) FILTER (WHERE hitl_decision = 'CONFIRMADO') AS hitl_confirmados,\n  COUNT(*) FILTER (WHERE hitl_decision = 'RECHAZADO') AS hitl_rechazados,\n  COUNT(*) FILTER (WHERE es_fallback = TRUE) AS uso_fallback,\n  ROUND(AVG(score_total) FILTER (WHERE score_total IS NOT NULL), 2) AS score_promedio,\n  ROUND(AVG(tokens_total) FILTER (WHERE tokens_total IS NOT NULL), 0) AS tokens_promedio\nFROM les_ejecuciones_diagnostico\nWHERE timestamp_ejecucion >= NOW() - INTERVAL '7 days'",
+        "options": {}
+      },
+      "id": "node-am-query-diag", "name": "Query Diagnósticos",
+      "type": "n8n-nodes-base.postgres", "typeVersion": 2.4,
+      "position": [420, 300],
+      "credentials": { "postgres": { "id": "", "name": "PostgreSQL LES" } }
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT\n  COUNT(*) AS total_monitorizaciones,\n  COUNT(*) FILTER (WHERE estado_general = 'ALERTA') AS alertas_detectadas,\n  COUNT(*) FILTER (WHERE es_fallback = TRUE) AS uso_fallback_mon,\n  ROUND(AVG(tokens_total) FILTER (WHERE tokens_total IS NOT NULL), 0) AS tokens_promedio_mon\nFROM les_ejecuciones_monitoreo\nWHERE timestamp_ejecucion >= NOW() - INTERVAL '7 days'",
+        "options": {}
+      },
+      "id": "node-am-query-mon", "name": "Query Monitorizaciones",
+      "type": "n8n-nodes-base.postgres", "typeVersion": 2.4,
+      "position": [420, 480],
+      "credentials": { "postgres": { "id": "", "name": "PostgreSQL LES" } }
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT\n  nivel_probabilidad,\n  hitl_decision,\n  hitl_comentario,\n  score_total,\n  modelo,\n  DATE(timestamp_ejecucion) AS fecha\nFROM les_ejecuciones_diagnostico\nWHERE hitl_decision IS NOT NULL\n  AND timestamp_ejecucion >= NOW() - INTERVAL '7 days'\nORDER BY timestamp_ejecucion DESC\nLIMIT 20",
+        "options": {}
+      },
+      "id": "node-am-query-hitl", "name": "Query Decisiones HITL",
+      "type": "n8n-nodes-base.postgres", "typeVersion": 2.4,
+      "position": [420, 660],
+      "credentials": { "postgres": { "id": "", "name": "PostgreSQL LES" } }
+    },
+    {
+      "parameters": {
+        "jsCode": "// Agregar resultados de los tres queries en un único objeto de métricas\nconst diagMetrics = $('Query Diagnósticos').first().json;\nconst monMetrics = $('Query Monitorizaciones').first().json;\nconst hitlDecisions = $('Query Decisiones HITL').all().map(i => i.json);\n\n// Calcular tasas derivadas\nconst totalHitl = parseInt(diagMetrics.total_hitl) || 0;\nconst hitlRevisados = parseInt(diagMetrics.hitl_revisados) || 0;\nconst hitlConfirmados = parseInt(diagMetrics.hitl_confirmados) || 0;\nconst hitlRechazados = parseInt(diagMetrics.hitl_rechazados) || 0;\nconst totalDiag = parseInt(diagMetrics.total_diagnosticos) || 0;\nconst usoFallback = parseInt(diagMetrics.uso_fallback) || 0;\n\nconst tasaConfirmacion = hitlRevisados > 0\n  ? ((hitlConfirmados / hitlRevisados) * 100).toFixed(1)\n  : null;\nconst tasaFallback = totalDiag > 0\n  ? ((usoFallback / totalDiag) * 100).toFixed(1)\n  : null;\nconst tasaAlertasMon = parseInt(monMetrics.total_monitorizaciones) > 0\n  ? ((parseInt(monMetrics.alertas_detectadas) / parseInt(monMetrics.total_monitorizaciones)) * 100).toFixed(1)\n  : null;\n\n// Período del reporte\nconst ahora = new Date();\nconst hace7dias = new Date(ahora.getTime() - 7 * 24 * 60 * 60 * 1000);\n\nconst metricas = {\n  periodo_desde: hace7dias.toISOString(),\n  periodo_hasta: ahora.toISOString(),\n  // Diagnóstico\n  total_diagnosticos: totalDiag,\n  casos_alto: parseInt(diagMetrics.casos_alto) || 0,\n  casos_medio: parseInt(diagMetrics.casos_medio) || 0,\n  casos_bajo: parseInt(diagMetrics.casos_bajo) || 0,\n  score_promedio: parseFloat(diagMetrics.score_promedio) || null,\n  // HITL\n  total_hitl: totalHitl,\n  hitl_revisados: hitlRevisados,\n  hitl_confirmados: hitlConfirmados,\n  hitl_rechazados: hitlRechazados,\n  tasa_confirmacion_hitl: tasaConfirmacion ? parseFloat(tasaConfirmacion) : null,\n  decisiones_hitl_detalle: hitlDecisions,\n  // Fallback\n  uso_fallback_diagnostico: usoFallback,\n  tasa_fallback: tasaFallback ? parseFloat(tasaFallback) : null,\n  // Monitoreo\n  total_monitorizaciones: parseInt(monMetrics.total_monitorizaciones) || 0,\n  alertas_detectadas: parseInt(monMetrics.alertas_detectadas) || 0,\n  tasa_alertas_monitoreo: tasaAlertasMon ? parseFloat(tasaAlertasMon) : null,\n  uso_fallback_monitoreo: parseInt(monMetrics.uso_fallback_mon) || 0\n};\n\nreturn [{ json: metricas }];"
+      },
+      "id": "node-am-aggregate", "name": "Agregar métricas",
+      "type": "n8n-nodes-base.code", "typeVersion": 2,
+      "position": [700, 480]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Construir payload completo para GPT-4o reporte de calidad\nconst metricas = $input.first().json;\n\nconst systemPrompt = 'Eres un experto en calidad de sistemas de IA clínica. Analizas métricas de rendimiento de un pipeline de diagnóstico y monitoreo de Lupus Eritematoso Sistémico (LES) para generar reportes de auto-mejora accionables.';\n\nconst userPrompt = `Analiza las siguientes métricas de la última semana del sistema LES-AI y genera un reporte de calidad en español:\\n\\nMÉTRICAS:\\n${JSON.stringify(metricas, null, 2)}\\n\\nGenera un análisis que incluya:\\n1. Resumen ejecutivo del período (2-3 oraciones)\\n2. Análisis de casos diagnósticos: distribución de probabilidades, score promedio\\n3. Análisis de decisiones HITL: concordancia médico/modelo, patrones en rechazos si los hay\\n4. Análisis de fallback: tasa de uso e implicancias\\n5. Análisis de monitoreo: tasa de alertas y tendencias\\n6. Recomendaciones concretas de mejora para la próxima semana\\n\\nSé específico con los números. Si no hay datos suficientes (total_diagnosticos = 0), indícalo claramente y no inventes métricas.`;\n\nreturn [{\n  json: {\n    metricas_originales: metricas,\n    openai_payload: {\n      model: 'openai/gpt-4o',\n      temperature: 0.3,\n      messages: [\n        { role: 'system', content: systemPrompt },\n        { role: 'user', content: userPrompt }\n      ]\n    }\n  }\n}];"
+      },
+      "id": "node-am-prepare-prompt", "name": "Preparar prompt reporte",
+      "type": "n8n-nodes-base.code", "typeVersion": 2,
+      "position": [920, 480]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://openrouter.ai/api/v1/chat/completions",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            { "name": "HTTP-Referer", "value": "https://coderhouse.com" },
+            { "name": "X-Title", "value": "LES-AutoMejora" }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ $json.openai_payload }}",
+        "options": { "timeout": 45000 }
+      },
+      "id": "node-am-llm", "name": "GPT-4o Reporte calidad",
+      "type": "n8n-nodes-base.httpRequest", "typeVersion": 4.2,
+      "position": [1140, 480],
+      "credentials": { "httpHeaderAuth": { "id": "", "name": "OpenRouter Header Auth" } }
+    },
+    {
+      "parameters": {
+        "jsCode": "// Preparar SQL para guardar el reporte de auto-mejora\nconst llmResponse = $input.first().json;\nconst metricas = $('Agregar métricas').first().json;\n\nconst reporteNarrativo = llmResponse.choices?.[0]?.message?.content || 'Sin reporte generado';\n\nconst escStr = (v) => (v !== null && v !== undefined) ? String(v).replace(/'/g, \"''\") : '';\nconst numOrNull = (v) => (v !== null && v !== undefined && !isNaN(v)) ? v : 'NULL';\nconst intOrNull = (v) => (v !== null && v !== undefined && !isNaN(v)) ? parseInt(v) : 'NULL';\n\nconst reporteJson = JSON.stringify({\n  metricas,\n  modelo_reporte: llmResponse.model || 'openai/gpt-4o',\n  tokens: llmResponse.usage || {}\n}).replace(/'/g, \"''\");\n\nconst sql = `INSERT INTO les_reportes_automejora (\n  periodo_desde, periodo_hasta,\n  total_diagnosticos, total_monitorizaciones,\n  casos_alto, casos_hitl_revisados,\n  tasa_confirmacion_hitl, tasa_fallback,\n  reporte_narrativo, reporte_json, modelo_reporte\n) VALUES (\n  '${escStr(metricas.periodo_desde)}',\n  '${escStr(metricas.periodo_hasta)}',\n  ${intOrNull(metricas.total_diagnosticos)},\n  ${intOrNull(metricas.total_monitorizaciones)},\n  ${intOrNull(metricas.casos_alto)},\n  ${intOrNull(metricas.hitl_revisados)},\n  ${numOrNull(metricas.tasa_confirmacion_hitl)},\n  ${numOrNull(metricas.tasa_fallback)},\n  '${escStr(reporteNarrativo)}',\n  '${reporteJson}'::jsonb,\n  '${escStr(llmResponse.model || 'openai/gpt-4o')}'\n)`;\n\nreturn [{ json: { sql, reporte_narrativo: reporteNarrativo, periodo_desde: metricas.periodo_desde, periodo_hasta: metricas.periodo_hasta } }];"
+      },
+      "id": "node-am-prepare-insert", "name": "Preparar insert reporte",
+      "type": "n8n-nodes-base.code", "typeVersion": 2,
+      "position": [1140, 480]
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "={{ $json.sql }}",
+        "options": {}
+      },
+      "id": "node-am-pg-insert", "name": "Guardar reporte PostgreSQL",
+      "type": "n8n-nodes-base.postgres", "typeVersion": 2.4,
+      "position": [1360, 480],
+      "continueOnFail": true,
+      "credentials": { "postgres": { "id": "", "name": "PostgreSQL LES" } }
+    }
+  ],
+  "connections": {
+    "Cron Semanal": {
+      "main": [[{ "node": "Query Diagnósticos", "type": "main", "index": 0 }]]
+    },
+    "Query Diagnósticos": {
+      "main": [[{ "node": "Query Monitorizaciones", "type": "main", "index": 0 }]]
+    },
+    "Query Monitorizaciones": {
+      "main": [[{ "node": "Query Decisiones HITL", "type": "main", "index": 0 }]]
+    },
+    "Query Decisiones HITL": {
+      "main": [[{ "node": "Agregar métricas", "type": "main", "index": 0 }]]
+    },
+    "Agregar métricas": {
+      "main": [[{ "node": "Preparar prompt reporte", "type": "main", "index": 0 }]]
+    },
+    "Preparar prompt reporte": {
+      "main": [[{ "node": "GPT-4o Reporte calidad", "type": "main", "index": 0 }]]
+    },
+    "GPT-4o Reporte calidad": {
+      "main": [[{ "node": "Preparar insert reporte", "type": "main", "index": 0 }]]
+    },
+    "Preparar insert reporte": {
+      "main": [[{ "node": "Guardar reporte PostgreSQL", "type": "main", "index": 0 }]]
+    }
+  },
+  "active": false,
+  "settings": { "executionOrder": "v1" },
+  "meta": { "templateCredsSetupCompleted": false },
+  "pinData": {}
+}

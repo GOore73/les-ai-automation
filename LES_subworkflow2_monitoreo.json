@@ -1,0 +1,252 @@
+{
+  "name": "LES - Monitoreo Efectos Adversos (Sub-workflow 2)",
+  "nodes": [
+    {
+      "parameters": {
+        "content": "## 📥 ENTRADA\nWebhook POST recibe datos del paciente LES\nen tratamiento: medicación activa, laboratorio\nactual y previo, controles periódicos.\nDisparo: HCE al recibir resultados de laboratorio.",
+        "height": 210, "width": 240, "color": 0
+      },
+      "id": "sticky-mon-01", "name": "Sticky Note 1",
+      "type": "n8n-nodes-base.stickyNote", "typeVersion": 1,
+      "position": [140, 155]
+    },
+    {
+      "parameters": {
+        "content": "## 🏥 PREPARACIÓN\nNormaliza medicación activa y laboratorio.\nGenera texto de query RAG específico\npor fármaco (HCQ, prednisona, etc.).\nFormatea prompt clínico de monitoreo.",
+        "height": 210, "width": 240, "color": 4
+      },
+      "id": "sticky-mon-02", "name": "Sticky Note 2",
+      "type": "n8n-nodes-base.stickyNote", "typeVersion": 1,
+      "position": [380, 155]
+    },
+    {
+      "parameters": {
+        "content": "## 🔍 PIPELINE RAG\n1. Embed query con Jina AI ES (768 dims)\n2. Pinecone filtrado por:\n   categoria = monitoreo-efectos-adversos\n3. Inyecta guías de toxicidad farmacológica\n   en el prompt clínico",
+        "height": 210, "width": 680, "color": 5
+      },
+      "id": "sticky-mon-03", "name": "Sticky Note 3",
+      "type": "n8n-nodes-base.stickyNote", "typeVersion": 1,
+      "position": [620, 155]
+    },
+    {
+      "parameters": {
+        "content": "## 🤖 LLM + FALLBACK + SALIDA\nPrimario: GPT-4o via OpenRouter.\nFallback: Llama-3.3-70b (free) si GPT-4o falla.\nSin HITL: respuesta directa HTTP 200\ncon estado de monitoreo y alertas por fármaco.",
+        "height": 210, "width": 680, "color": 1
+      },
+      "id": "sticky-mon-04", "name": "Sticky Note 4",
+      "type": "n8n-nodes-base.stickyNote", "typeVersion": 1,
+      "position": [1300, 155]
+    },
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "les-monitoreo",
+        "responseMode": "responseNode",
+        "options": {}
+      },
+      "id": "node-mon-webhook", "name": "Webhook Monitoreo",
+      "type": "n8n-nodes-base.webhook", "typeVersion": 2,
+      "position": [200, 300],
+      "webhookId": "les-mon-wh-001"
+    },
+    {
+      "parameters": {
+        "jsCode": "// ============================================================\n// SUB-WORKFLOW 2: Preparar datos de monitoreo de efectos adversos\n// ------------------------------------------------------------\n// Entrada: body del webhook con datos del paciente medicado\n//   paciente_id, edad, sexo\n//   medicacion_activa: array de { farmaco, dosis_mg_dia, meses_uso }\n//   laboratorio_actual: { fecha, hemograma, hepatograma, funcion_renal, glucemia, etc }\n//   laboratorio_previo: { fecha, hemograma } (opcional, para tendencias)\n//   ultimo_control_oftalmologico: fecha string (para HCQ)\n//   ultimo_control_densitometria: fecha string (para corticoides)\n// Salida: prompt_base, texto_query_rag, jina_embed_request\n// ============================================================\nconst data = $input.first().json.body;\n\n// --- Medicación activa ---\nconst medicacionActiva = data.medicacion_activa || [];\nconst farmacos = medicacionActiva.map(m => m.farmaco).join(', ');\nconst medicacionDetalle = medicacionActiva\n  .map(m => `${m.farmaco} ${m.dosis_mg_dia}mg/día (${m.meses_uso} meses de uso)`)\n  .join('; ');\n\n// --- Laboratorio actual ---\nconst labActual = data.laboratorio_actual || {};\nconst labPrevio = data.laboratorio_previo || {};\nconst hemo = labActual.hemograma || {};\nconst hemoPrev = labPrevio.hemograma || {};\nconst hepato = labActual.hepatograma || {};\nconst renal = labActual.funcion_renal || {};\n\n// Tendencias si hay laboratorio previo\nconst tendenciaLeuco = hemo.leucocitos && hemoPrev.leucocitos\n  ? ` (previo: ${hemoPrev.leucocitos})` : '';\nconst tendenciaPlaquet = hemo.plaquetas && hemoPrev.plaquetas\n  ? ` (previo: ${hemoPrev.plaquetas})` : '';\n\n// Formato de laboratorio actual con referencia y tendencia\nconst labLineas = [\n  `Leucocitos: ${hemo.leucocitos ?? 'no realizado'}/mm3 (ref: 4500-11000)${tendenciaLeuco}`,\n  `Linfocitos: ${hemo.linfocitos ?? 'no realizado'}/mm3 (ref: 1000-4800)`,\n  `Plaquetas: ${hemo.plaquetas ?? 'no realizado'}/mm3 (ref: 150000-400000)${tendenciaPlaquet}`,\n  `Hemoglobina: ${hemo.hemoglobina ?? 'no realizado'} g/dL (ref: F>12 / M>13)`,\n  `TGO: ${hepato.TGO ?? 'no realizado'} U/L (ref: <40)`,\n  `TGP: ${hepato.TGP ?? 'no realizado'} U/L (ref: <40)`,\n  `Bilirrubina total: ${hepato.bilirrubina_total ?? 'no realizado'} mg/dL (ref: <1.2)`,\n  `Creatinina: ${renal.creatinina ?? 'no realizado'} mg/dL (ref: 0.5-1.1)`,\n  `Glucemia: ${labActual.glucemia ?? 'no realizado'} mg/dL (ref: 70-100)`,\n  `Colesterol total: ${labActual.colesterol_total ?? 'no realizado'} mg/dL (ref: <200)`,\n  `Triglicéridos: ${labActual.trigliceridos ?? 'no realizado'} mg/dL (ref: <150)`\n].map(l => `  - ${l}`).join('\\n');\n\n// Controles periódicos\nconst controlOftal = data.ultimo_control_oftalmologico || 'no registrado';\nconst controlDenso = data.ultimo_control_densitometria || 'no registrado';\nconst fechaLabPrevio = labPrevio.fecha ? `(laboratorio previo del ${labPrevio.fecha})` : '(sin laboratorio previo registrado)';\n\n// --- Prompt clínico base ---\nconst promptBase = `Evalúa el estado de monitoreo de efectos adversos farmacológicos para el siguiente paciente con LES en tratamiento activo.\\n\\nDATOS DEL PACIENTE:\\n  ID: ${data.paciente_id}\\n  Edad: ${data.edad} años | Sexo: ${data.sexo}\\n\\nMEDICACIÓN ACTIVA:\\n  ${medicacionDetalle}\\n\\nLABORATORIO ACTUAL (fecha: ${labActual.fecha || 'no registrada'}) ${fechaLabPrevio}:\\n${labLineas}\\n\\nCONTROLES PERIÓDICOS ESPECÍFICOS:\\n  Último control oftalmológico (relevante para HCQ): ${controlOftal}\\n  Última densitometría ósea (relevante para corticoides): ${controlDenso}`;\n\n// --- Texto query para RAG ---\n// Query específico por fármacos presentes para recuperar guías relevantes\nconst textoQueryRAG = `Monitoreo de toxicidad y efectos adversos de ${farmacos} en paciente con Lupus Eritematoso Sistémico. Parámetros hematológicos, hepáticos, renales y metabólicos. Controles periódicos específicos por fármaco. Umbrales de alerta y acciones recomendadas.`;\n\nreturn [{\n  json: {\n    paciente_id: data.paciente_id,\n    datos_originales: data,\n    prompt_base: promptBase,\n    texto_query_rag: textoQueryRAG,\n    medicacion_activa: medicacionActiva,\n    jina_embed_request: {\n      model: 'jina-embeddings-v2-base-es',\n      input: [textoQueryRAG]\n    }\n  }\n}];"
+      },
+      "id": "node-mon-prepare", "name": "Preparar datos monitoreo",
+      "type": "n8n-nodes-base.code", "typeVersion": 2,
+      "position": [420, 300]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://api.jina.ai/v1/embeddings",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ $json.jina_embed_request }}",
+        "options": { "timeout": 15000 }
+      },
+      "id": "node-mon-jina", "name": "Jina Embed Query",
+      "type": "n8n-nodes-base.httpRequest", "typeVersion": 4.2,
+      "position": [640, 300],
+      "credentials": { "httpHeaderAuth": { "id": "", "name": "Jina AI" } }
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://les-knowledge-base-v082p3h.svc.aped-4627-b74a.pinecone.io/query",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={\n  \"vector\": {{ JSON.stringify($json.data[0].embedding) }},\n  \"topK\": 5,\n  \"namespace\": \"les-clinico\",\n  \"includeMetadata\": true,\n  \"filter\": {\n    \"categoria\": { \"$eq\": \"monitoreo-efectos-adversos\" }\n  }\n}",
+        "options": { "timeout": 15000 }
+      },
+      "id": "node-mon-pinecone", "name": "Pinecone Query Monitoreo",
+      "type": "n8n-nodes-base.httpRequest", "typeVersion": 4.2,
+      "position": [860, 300],
+      "credentials": { "httpHeaderAuth": { "id": "", "name": "Pinecone LES" } }
+    },
+    {
+      "parameters": {
+        "jsCode": "// ============================================================\n// SUB-WORKFLOW 2: Inyectar contexto RAG + construir payload LLM\n// ------------------------------------------------------------\n// Entrada: respuesta Pinecone filtrada por monitoreo-efectos-adversos\n//          + datos de preparación (prompt base, medicación)\n// Proceso: construye prompt enriquecido con guías de toxicidad\n//          recuperadas del RAG específico de monitoreo\n// Salida: openai_payload y fallback_payload\n// ============================================================\nconst pineconeResponse = $input.first().json;\nconst prepData = $('Preparar datos monitoreo').first().json;\n\n// Extraer fragmentos recuperados por Pinecone\nconst matches = pineconeResponse.matches || [];\nconst contextoRAG = matches\n  .map((m, i) => `[Fuente ${i+1} | Score: ${m.score.toFixed(3)} | ${m.metadata?.titulo_seccion || 'Guía de monitoreo'}]\\n${m.metadata?.text || ''}`)\n  .join('\\n\\n');\n\n// Si no hay fragmentos recuperados (categoria sin vectores), avisar al LLM\nconst contextoFinal = matches.length > 0\n  ? contextoRAG\n  : 'No se recuperaron guías específicas de monitoreo. Aplica criterios clínicos estándar de toxicidad farmacológica en LES.';\n\n// Prompt enriquecido con instrucciones de análisis por fármaco\nconst promptEnriquecido = `${prepData.prompt_base}\\n\\n=== GUÍAS DE MONITOREO DE REFERENCIA (RAG) ===\\nFragmentos de guías clínicas validadas para monitoreo de toxicidad farmacológica en LES:\\n\\n${contextoFinal}\\n\\n=== INSTRUCCIONES DE ANÁLISIS ===\\nPara CADA fármaco en la medicación activa, evalúa:\\n\\n1. HIDROXICLOROQUINA (HCQ) — si está en medicación:\\n   - Control oftalmológico: alerta si han pasado más de 12 meses desde el último control\\n   - Cardiotoxicidad: evalúa si hay datos de ECG disponibles\\n   - Nivel alerta retinal: <12 meses = OK, 12-18 meses = LEVE, >18 meses = MODERADO\\n\\n2. PREDNISONA / CORTICOIDES — si están en medicación:\\n   - Glucemia: alerta LEVE >100 mg/dL, MODERADO >126 mg/dL, GRAVE >200 mg/dL\\n   - Perfil lipídico: alerta si colesterol >200 o triglicéridos >150\\n   - Densitometría: alerta LEVE si >12 meses, MODERADO si >24 meses\\n\\n3. MICOFENOLATO / AZATIOPRINA — si están en medicación:\\n   - Leucopenia: alerta LEVE <3500, MODERADO <2500, GRAVE <1000/mm3\\n   - Trombocitopenia: alerta LEVE <100.000, MODERADO <50.000, GRAVE <20.000/mm3\\n   - Hepatotoxicidad: alerta LEVE TGO/TGP 1-3x normal, MODERADO 3-5x, GRAVE >5x\\n\\n4. CUALQUIER FÁRMACO — aplica siempre (independientemente de la medicación):\\n   - Plaquetas: alerta LEVE 100.000-149.999, MODERADO 50.000-99.999, GRAVE <50.000/mm3\\n   - Tendencia plaquetaria: si cayeron >15% respecto al previo → indicar en hallazgos aunque estén en rango\\n   - Leucocitos: alerta LEVE 3000-4499, MODERADO 2000-2999, GRAVE <2000/mm3\\n   - Función renal: alerta si creatinina aumentó >25% respecto al previo\\n   - Citopenias graves requieren acción inmediata\\n\\nDetermina estado_general_monitoreo:\\n  - OK: todos los parámetros dentro de rango normal\\n  - ALERTA: al menos un parámetro fuera de rango o control vencido\\n\\nResponde ÚNICAMENTE con este JSON sin texto adicional:\\n{\\n  \\\"estado_general_monitoreo\\\": \\\"<OK|ALERTA>\\\",\\n  \\\"medicamentos_evaluados\\\": [\\n    {\\n      \\\"farmaco\\\": \\\"<nombre exacto del payload>\\\",\\n      \\\"estado\\\": \\\"<OK|REQUIERE_CONTROL|ALERTA>\\\",\\n      \\\"nivel_alerta\\\": \\\"<OK|LEVE|MODERADO|GRAVE>\\\",\\n      \\\"hallazgos\\\": \\\"<descripción clínica de los hallazgos relevantes>\\\",\\n      \\\"accion_recomendada\\\": \\\"<acción concreta sugerida>\\\"\\n    }\\n  ],\\n  \\\"estudios_pendientes\\\": [\\\"<estudio vencido o no realizado>\\\"],\\n  \\\"proxima_fecha_control_sugerida\\\": \\\"<YYYY-MM-DD>\\\",\\n  \\\"resumen_clinico\\\": \\\"<resumen en 2-3 oraciones para el médico tratante>\\\",\\n  \\\"fuentes_rag_utilizadas\\\": <número>\\n}`;\n\nconst systemPrompt = 'Eres un asistente clínico especializado en el monitoreo de seguridad farmacológica en Lupus Eritematoso Sistémico (LES). Evalúas parámetros de laboratorio y controles periódicos para detectar señales tempranas de toxicidad por fármacos de mantenimiento como hidroxicloroquina, corticoides, micofenolato y azatioprina. Tu análisis es orientativo y debe ser validado por el médico tratante. Responde siempre en formato JSON estructurado, sin texto adicional.';\n\n// Payload primario: GPT-4o\nconst openaiPayload = {\n  model: 'openai/gpt-4o',\n  temperature: 0.1,\n  response_format: { type: 'json_object' },\n  messages: [\n    { role: 'system', content: systemPrompt },\n    { role: 'user', content: promptEnriquecido }\n  ]\n};\n\n// Payload fallback: Llama-3.3-70b (sin vision, max_tokens explícito)\nconst fallbackPayload = {\n  model: 'meta-llama/llama-3.3-70b-instruct:free',\n  temperature: 0.1,\n  max_tokens: 4096,\n  messages: [\n    { role: 'system', content: systemPrompt },\n    { role: 'user', content: promptEnriquecido }\n  ]\n};\n\nreturn [{\n  json: {\n    paciente_id: prepData.paciente_id,\n    datos_originales: prepData.datos_originales,\n    rag_chunks_recuperados: matches.length,\n    openai_payload: openaiPayload,\n    fallback_payload: fallbackPayload\n  }\n}];"
+      },
+      "id": "node-mon-rag-inject", "name": "Inyectar contexto RAG monitoreo",
+      "type": "n8n-nodes-base.code", "typeVersion": 2,
+      "position": [1080, 300]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://openrouter.ai/api/v1/chat/completions",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            { "name": "HTTP-Referer", "value": "https://coderhouse.com" },
+            { "name": "X-Title", "value": "LES-Monitoreo-N8N" }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ $json.openai_payload }}",
+        "options": { "timeout": 45000 }
+      },
+      "id": "node-mon-gpt4o", "name": "GPT-4o Análisis Monitoreo",
+      "type": "n8n-nodes-base.httpRequest", "typeVersion": 4.2,
+      "position": [1300, 300],
+      "continueOnFail": true,
+      "credentials": { "httpHeaderAuth": { "id": "", "name": "OpenRouter Header Auth" } }
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "string": [
+            {
+              "value1": "={{ typeof $json.choices !== 'undefined' ? 'ok' : 'error' }}",
+              "operation": "equal",
+              "value2": "ok"
+            }
+          ]
+        }
+      },
+      "id": "node-mon-if-llm", "name": "¿LLM primario OK?",
+      "type": "n8n-nodes-base.if", "typeVersion": 1,
+      "position": [1520, 300]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://openrouter.ai/api/v1/chat/completions",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            { "name": "HTTP-Referer", "value": "https://coderhouse.com" },
+            { "name": "X-Title", "value": "LES-Monitoreo-Fallback" }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ $('Inyectar contexto RAG monitoreo').first().json.fallback_payload }}",
+        "options": { "timeout": 60000 }
+      },
+      "id": "node-mon-fallback", "name": "Fallback LLM Monitoreo",
+      "type": "n8n-nodes-base.httpRequest", "typeVersion": 4.2,
+      "position": [1520, 500],
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 5000,
+      "credentials": { "httpHeaderAuth": { "id": "", "name": "OpenRouter Header Auth" } }
+    },
+    {
+      "parameters": {
+        "jsCode": "// ============================================================\n// SUB-WORKFLOW 2: Parsear respuesta del LLM de monitoreo\n// ------------------------------------------------------------\n// Entrada: respuesta de GPT-4o o Llama-3.3 (mismo formato OpenAI)\n// Proceso: extrae JSON del content, detecta si fue fallback,\n//          estructura la respuesta final de monitoreo\n// Salida: resultado completo con alertas por fármaco y metadata\n// ============================================================\nconst llmResponse = $input.first().json;\nconst ragData = $('Inyectar contexto RAG monitoreo').first().json;\n\n// Detectar si vino del fallback (Llama) o del primario (GPT-4o)\nconst modeloUsado = llmResponse.model || 'desconocido';\nconst esFallback = modeloUsado.includes('llama') || modeloUsado.includes('meta');\n\nlet analisis;\ntry {\n  const content = llmResponse.choices[0].message.content;\n  // Limpiar posible markdown wrapper\n  const contentLimpio = content.replace(/^```json\\n?|```$/g, '').trim();\n  analisis = JSON.parse(contentLimpio);\n} catch (e) {\n  analisis = {\n    error: 'Error al parsear respuesta del LLM',\n    raw_content: llmResponse.choices?.[0]?.message?.content || 'sin contenido',\n    parse_error: e.message\n  };\n}\n\nreturn [{\n  json: {\n    paciente_id: ragData.paciente_id,\n    timestamp: new Date().toISOString(),\n    rag_chunks_recuperados: ragData.rag_chunks_recuperados,\n    resultado_monitoreo: analisis,\n    metadata: {\n      modelo: modeloUsado,\n      es_fallback: esFallback,\n      tokens_prompt:     llmResponse.usage?.prompt_tokens     ?? null,\n      tokens_completion: llmResponse.usage?.completion_tokens ?? null,\n      tokens_total:      llmResponse.usage?.total_tokens      ?? null,\n      version_workflow: 'v1-monitoreo-adversos'\n    }\n  }\n}];"
+      },
+      "id": "node-mon-parse", "name": "Parsear respuesta monitoreo",
+      "type": "n8n-nodes-base.code", "typeVersion": 2,
+      "position": [1740, 300]
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ JSON.stringify($json, null, 2) }}",
+        "options": {
+          "responseCode": 200,
+          "responseHeaders": {
+            "entries": [{ "name": "Content-Type", "value": "application/json" }]
+          }
+        }
+      },
+      "id": "node-mon-respond", "name": "Responder al Webhook",
+      "type": "n8n-nodes-base.respondToWebhook", "typeVersion": 1.1,
+      "position": [1960, 300]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Preparar SQL log monitoreo de efectos adversos\nconst data = $input.first().json;\nconst resultado = data.resultado_monitoreo || {};\nconst meta = data.metadata || {};\n\nconst escStr = (v) => (v !== null && v !== undefined) ? String(v).replace(/'/g, \"''\") : '';\nconst boolVal = (v) => v === true ? 'TRUE' : v === false ? 'FALSE' : 'NULL';\nconst intVal = (v) => (v !== null && v !== undefined && !isNaN(Number(v))) ? parseInt(v) : 'NULL';\n\nconst farmacos = JSON.stringify(resultado.medicamentos_evaluados || []).replace(/'/g, \"''\");\nconst estudios = JSON.stringify(resultado.estudios_pendientes || []).replace(/'/g, \"''\");\n\nconst sql = `INSERT INTO les_ejecuciones_monitoreo (\n  patient_id, timestamp_ejecucion, estado_general,\n  farmacos_evaluados, estudios_pendientes,\n  rag_chunks_recuperados, modelo, es_fallback, tokens_total,\n  version_workflow\n) VALUES (\n  '${escStr(data.paciente_id)}',\n  '${escStr(data.timestamp)}',\n  '${escStr(resultado.estado_general_monitoreo || 'DESCONOCIDO')}',\n  '${farmacos}'::jsonb,\n  '${estudios}'::jsonb,\n  ${intVal(data.rag_chunks_recuperados)},\n  '${escStr(meta.modelo || 'desconocido')}',\n  ${boolVal(meta.es_fallback)},\n  ${intVal(meta.tokens_total)},\n  '${escStr(meta.version_workflow || 'v1-monitoreo-adversos')}'\n)`;\n\nreturn [{ json: { sql } }];"
+      },
+      "id": "node-mon-code-log", "name": "Preparar log monitoreo",
+      "type": "n8n-nodes-base.code", "typeVersion": 2,
+      "position": [2180, 300]
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "={{ $json.sql }}",
+        "options": {}
+      },
+      "id": "node-mon-pg-log", "name": "Log PostgreSQL Monitoreo",
+      "type": "n8n-nodes-base.postgres", "typeVersion": 2.4,
+      "position": [2400, 300],
+      "continueOnFail": true,
+      "credentials": { "postgres": { "id": "", "name": "PostgreSQL LES" } }
+    }
+  ],
+  "connections": {
+    "Webhook Monitoreo": {
+      "main": [[{ "node": "Preparar datos monitoreo", "type": "main", "index": 0 }]]
+    },
+    "Preparar datos monitoreo": {
+      "main": [[{ "node": "Jina Embed Query", "type": "main", "index": 0 }]]
+    },
+    "Jina Embed Query": {
+      "main": [[{ "node": "Pinecone Query Monitoreo", "type": "main", "index": 0 }]]
+    },
+    "Pinecone Query Monitoreo": {
+      "main": [[{ "node": "Inyectar contexto RAG monitoreo", "type": "main", "index": 0 }]]
+    },
+    "Inyectar contexto RAG monitoreo": {
+      "main": [[{ "node": "GPT-4o Análisis Monitoreo", "type": "main", "index": 0 }]]
+    },
+    "GPT-4o Análisis Monitoreo": {
+      "main": [[{ "node": "¿LLM primario OK?", "type": "main", "index": 0 }]]
+    },
+    "¿LLM primario OK?": {
+      "main": [
+        [{ "node": "Parsear respuesta monitoreo", "type": "main", "index": 0 }],
+        [{ "node": "Fallback LLM Monitoreo", "type": "main", "index": 0 }]
+      ]
+    },
+    "Fallback LLM Monitoreo": {
+      "main": [[{ "node": "Parsear respuesta monitoreo", "type": "main", "index": 0 }]]
+    },
+    "Parsear respuesta monitoreo": {
+      "main": [[{ "node": "Responder al Webhook", "type": "main", "index": 0 }]]
+    },
+    "Responder al Webhook": {
+      "main": [[{ "node": "Preparar log monitoreo", "type": "main", "index": 0 }]]
+    },
+    "Preparar log monitoreo": {
+      "main": [[{ "node": "Log PostgreSQL Monitoreo", "type": "main", "index": 0 }]]
+    }
+  },
+  "active": false,
+  "settings": { "executionOrder": "v1" },
+  "meta": { "templateCredsSetupCompleted": false },
+  "pinData": {}
+}

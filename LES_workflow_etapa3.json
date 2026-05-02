@@ -1,0 +1,376 @@
+{
+  "name": "LES - Diagnóstico v3 (HITL + Fallback + Multimodal)",
+  "nodes": [
+    {
+      "parameters": {
+        "content": "## 📥 ENTRADA\nWebhook POST recibe datos del paciente:\nsíntomas + analitos de laboratorio.\nOpcional: imagen_base64 o imagen_url\npara análisis multimodal (rash malar,\nlesiones cutáneas).",
+        "height": 210, "width": 220, "color": 0
+      },
+      "id": "sticky-dx-01", "name": "Sticky Note 1",
+      "type": "n8n-nodes-base.stickyNote", "typeVersion": 1,
+      "position": [140, 155]
+    },
+    {
+      "parameters": {
+        "content": "## 🏥 PREPARACIÓN CLÍNICA\nNormaliza síntomas y laboratorio.\nDetecta imagen para modo multimodal.\nConstruye prompt y query RAG.",
+        "height": 210, "width": 240, "color": 4
+      },
+      "id": "sticky-dx-02", "name": "Sticky Note 2",
+      "type": "n8n-nodes-base.stickyNote", "typeVersion": 1,
+      "position": [360, 155]
+    },
+    {
+      "parameters": {
+        "content": "## 🔍 PIPELINE RAG\n1. Embed query con Jina AI ES (768 dims)\n2. Búsqueda semántica Pinecone (top 5)\n3. Inyecta fragmentos en prompt\n   Si hay imagen → formato vision GPT-4o",
+        "height": 210, "width": 680, "color": 5
+      },
+      "id": "sticky-dx-03", "name": "Sticky Note 3",
+      "type": "n8n-nodes-base.stickyNote", "typeVersion": 1,
+      "position": [580, 155]
+    },
+    {
+      "parameters": {
+        "content": "## 🤖 LLM + FALLBACK\nPrimario: GPT-4o via OpenRouter.\nSi falla → Fallback: Llama-3 free.\n¿LLM OK? (IF) decide la rama.\nAmbos caminos convergen en Parsear.",
+        "height": 210, "width": 560, "color": 1
+      },
+      "id": "sticky-dx-04", "name": "Sticky Note 4",
+      "type": "n8n-nodes-base.stickyNote", "typeVersion": 1,
+      "position": [1240, 155]
+    },
+    {
+      "parameters": {
+        "content": "## 🧑‍⚕️ HUMAN-IN-THE-LOOP\nSi nivel_probabilidad = ALTO:\n→ Respond (preliminar) al caller\n→ Wait node: pausa hasta aprobación\n→ Médico llama URL de reanudación\n→ Registrar decisión HITL\nSi MEDIO o BAJO: respuesta directa.",
+        "height": 210, "width": 700, "color": 3
+      },
+      "id": "sticky-dx-05", "name": "Sticky Note 5",
+      "type": "n8n-nodes-base.stickyNote", "typeVersion": 1,
+      "position": [1800, 155]
+    },
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "les-diagnostico",
+        "responseMode": "responseNode",
+        "options": {}
+      },
+      "id": "node-webhook", "name": "Webhook Entrada",
+      "type": "n8n-nodes-base.webhook", "typeVersion": 2,
+      "position": [200, 300],
+      "webhookId": "les-dx-wh-001"
+    },
+    {
+      "parameters": {
+        "jsCode": "// ============================================================\n// ETAPA 3: Preparación del prompt clínico + detección multimodal\n// ------------------------------------------------------------\n// Entrada: body del webhook con datos del paciente\n//   Opcional: imagen_base64 (base64 JPEG) o imagen_url (URL pública)\n//   para análisis multimodal de lesiones cutáneas\n// Proceso: normaliza síntomas y laboratorio, construye prompt base,\n//   construye texto de query RAG, detecta si hay imagen\n// Salida: prompt_clinico_base, jina_embed_request, tiene_imagen\n// ============================================================\nconst data = $input.first().json.body;\n\n// --- Síntomas presentes ---\nconst sintomasPresentes = Object.entries(data.sintomas || {})\n  .filter(([k, v]) => v === true)\n  .map(([k]) => k.replace(/_/g, ' '))\n  .join(', ') || 'Ninguno reportado';\n\n// --- Laboratorio ---\nconst lab = data.laboratorio || {};\nconst hemo = lab.hemograma || {};\n\nconst laboratorioLineas = [\n  `ANA: ${lab.ANA ?? 'no realizado'}`,\n  `Anti-dsDNA: ${lab.anti_dsDNA ?? 'no realizado'}`,\n  `Anti-Sm: ${lab.anti_Sm ?? 'no realizado'}`,\n  `Complemento C3: ${lab.C3 ?? 'no realizado'} mg/dL (ref: 90-180)`,\n  `Complemento C4: ${lab.C4 ?? 'no realizado'} mg/dL (ref: 16-47)`,\n  `Leucocitos: ${hemo.leucocitos ?? 'no realizado'}/mm3 (ref: 4500-11000)`,\n  `Linfocitos: ${hemo.linfocitos ?? 'no realizado'}/mm3 (ref: 1000-4800)`,\n  `Plaquetas: ${hemo.plaquetas ?? 'no realizado'}/mm3 (ref: 150000-400000)`,\n  `Creatinina: ${lab.creatinina ?? 'no realizado'} mg/dL`,\n  `Proteinuria 24h: ${lab.proteinuria_24h ?? 'no realizado'} mg/dia`,\n  `PCR: ${lab.PCR ?? 'no realizado'} mg/L (ref: <5)`,\n  `VSG: ${lab.VSG ?? 'no realizado'} mm/h`\n].map(l => `  - ${l}`).join('\\n');\n\n// --- Prompt clínico base ---\nconst promptClinicoBase = `Analiza el siguiente caso clínico para posible Lupus Eritematoso Sistémico (LES) aplicando los criterios de clasificación ACR/EULAR 2019.\\n\\nDATOS DEL PACIENTE:\\n  ID: ${data.patient_id}\\n  Edad: ${data.edad} años | Sexo: ${data.sexo}\\n\\nSINTOMAS PRESENTES:\\n  ${sintomasPresentes}\\n\\nRESULTADOS DE LABORATORIO:\\n${laboratorioLineas}`;\n\n// --- Texto de consulta para RAG ---\nconst textoQueryRAG = `Paciente con ${sintomasPresentes}. Laboratorio: ANA ${lab.ANA}, anti-dsDNA ${lab.anti_dsDNA}, C3 ${lab.C3} mg/dL, C4 ${lab.C4} mg/dL, leucocitos ${hemo.leucocitos}, plaquetas ${hemo.plaquetas}. Criterios diagnósticos LES ACR EULAR 2019 scoring dominios.`;\n\n// --- Detección multimodal ---\n// Si el payload incluye imagen (rash malar, lesiones cutáneas, etc.)\n// el nodo de inyección RAG construirá un mensaje vision para GPT-4o\nconst imagenBase64 = data.imagen_base64 || null;\nconst imagenUrl = data.imagen_url || null;\nconst tieneImagen = !!(imagenBase64 || imagenUrl);\n\nreturn [{\n  json: {\n    patient_id: data.patient_id,\n    datos_originales: data,\n    prompt_clinico_base: promptClinicoBase,\n    texto_query_rag: textoQueryRAG,\n    tiene_imagen: tieneImagen,\n    imagen_base64: imagenBase64,\n    imagen_url: imagenUrl,\n    jina_embed_request: {\n      model: 'jina-embeddings-v2-base-es',\n      input: [textoQueryRAG]\n    }\n  }\n}];"
+      },
+      "id": "node-code-prepare", "name": "Preparar prompt clínico",
+      "type": "n8n-nodes-base.code", "typeVersion": 2,
+      "position": [420, 300]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://api.jina.ai/v1/embeddings",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ $json.jina_embed_request }}",
+        "options": { "timeout": 15000 }
+      },
+      "id": "node-jina-embed-query", "name": "Jina Embed Query RAG",
+      "type": "n8n-nodes-base.httpRequest", "typeVersion": 4.2,
+      "position": [640, 300],
+      "credentials": { "httpHeaderAuth": { "id": "", "name": "Jina AI" } }
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://les-knowledge-base-v082p3h.svc.aped-4627-b74a.pinecone.io/query",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={\n  \"vector\": {{ JSON.stringify($json.data[0].embedding) }},\n  \"topK\": 5,\n  \"namespace\": \"les-clinico\",\n  \"includeMetadata\": true,\n  \"filter\": {\n    \"categoria\": { \"$eq\": \"criterios-clasificacion\" }\n  }\n}",
+        "options": { "timeout": 15000 }
+      },
+      "id": "node-pinecone-query", "name": "Pinecone Query RAG",
+      "type": "n8n-nodes-base.httpRequest", "typeVersion": 4.2,
+      "position": [860, 300],
+      "credentials": { "httpHeaderAuth": { "id": "", "name": "Pinecone LES" } }
+    },
+    {
+      "parameters": {
+        "jsCode": "// ============================================================\n// ETAPA 3: Inyectar contexto RAG + construir payload multimodal\n// ------------------------------------------------------------\n// Entrada: respuesta Pinecone (matches con fragmentos clínicos)\n//          + datos de preparación (prompt base, imagen opcional)\n// Proceso: construye prompt enriquecido con contexto RAG\n//          Si tiene_imagen → formato vision (content array)\n//          Si no → formato texto estándar\n// Salida: openai_payload listo para GPT-4o (primario) y fallback\n// ============================================================\nconst pineconeResponse = $input.first().json;\nconst prepData = $('Preparar prompt clínico').first().json;\n\n// Extraer fragmentos recuperados por Pinecone\nconst matches = pineconeResponse.matches || [];\nconst contextoRAG = matches\n  .map((m, i) => `[Fuente ${i+1} | Score: ${m.score.toFixed(3)} | ${m.metadata?.titulo_seccion || ''}]\\n${m.metadata?.text || ''}`)\n  .join('\\n\\n');\n\n// Prompt enriquecido con contexto RAG\nconst promptEnriquecido = `${prepData.prompt_clinico_base}\\n\\n=== CONTEXTO CLÍNICO DE REFERENCIA (RAG) ===\\nFragmentos de guías clínicas validadas relevantes para este caso:\\n\\n${contextoRAG}\\n\\n=== INSTRUCCIONES DE ANÁLISIS ===\\n1. Verifica si ANA es mayor o igual a 1:80 (criterio de entrada obligatorio ACR/EULAR 2019).\\n2. Evalúa cada uno de los 8 dominios usando el contexto de referencia y asigna el puntaje correcto.\\n3. Suma el score total. Clasificación LES requiere: ANA positivo + score mayor o igual a 10.\\n4. Determina nivel de probabilidad: BAJO menor a 5 puntos, MEDIO entre 5 y 9 puntos, ALTO mayor o igual a 10 puntos.\\n5. Si hay imagen adjunta, descríbela e intégrala al análisis dermatológico (dominio mucocutáneo).\\n6. Genera recomendación clínica apropiada al nivel de probabilidad.\\n7. Sugiere estudios adicionales si corresponde.\\n\\nResponde ÚNICAMENTE con este JSON sin texto adicional:\\n{\\n  \\\"score_total\\\": <número entero>,\\n  \\\"criterio_entrada_ana\\\": <true|false>,\\n  \\\"dominios\\\": {\\n    \\\"constitucional\\\":     { \\\"puntos\\\": <n>, \\\"hallazgos\\\": \\\"<desc>\\\" },\\n    \\\"hematologico\\\":       { \\\"puntos\\\": <n>, \\\"hallazgos\\\": \\\"<desc>\\\" },\\n    \\\"neuropsiquiatrico\\\":  { \\\"puntos\\\": <n>, \\\"hallazgos\\\": \\\"<desc>\\\" },\\n    \\\"mucocutaneo\\\":        { \\\"puntos\\\": <n>, \\\"hallazgos\\\": \\\"<desc>\\\" },\\n    \\\"seroso\\\":             { \\\"puntos\\\": <n>, \\\"hallazgos\\\": \\\"<desc>\\\" },\\n    \\\"musculoesqueletico\\\": { \\\"puntos\\\": <n>, \\\"hallazgos\\\": \\\"<desc>\\\" },\\n    \\\"renal\\\":              { \\\"puntos\\\": <n>, \\\"hallazgos\\\": \\\"<desc>\\\" },\\n    \\\"inmunologico\\\":       { \\\"puntos\\\": <n>, \\\"hallazgos\\\": \\\"<desc>\\\" }\\n  },\\n  \\\"analisis_imagen\\\": \\\"<descripción si hay imagen, null si no>\\\",\\n  \\\"nivel_probabilidad\\\": \\\"<BAJO|MEDIO|ALTO>\\\",\\n  \\\"clasificacion_les\\\": <true|false>,\\n  \\\"recomendacion_clinica\\\": \\\"<texto>\\\",\\n  \\\"estudios_adicionales_sugeridos\\\": [\\\"<estudio1>\\\"],\\n  \\\"fuentes_rag_utilizadas\\\": <número>\\n}`;\n\nconst systemPrompt = 'Eres un asistente clínico de soporte especializado en Lupus Eritematoso Sistémico (LES). Evalúas datos clínicos y de laboratorio aplicando los criterios ACR/EULAR 2019 con apoyo de contexto documental verificado. Tu análisis es orientativo y requiere validación por médico especialista. Responde siempre en formato JSON estructurado, sin texto adicional.';\n\n// Construir content del mensaje usuario según si hay imagen o no\n// Multimodal: GPT-4o acepta array de content con type text + image_url\nlet userContent;\nif (prepData.tiene_imagen) {\n  const imageSource = prepData.imagen_base64\n    ? { url: `data:image/jpeg;base64,${prepData.imagen_base64}` }\n    : { url: prepData.imagen_url };\n  userContent = [\n    { type: 'text', text: promptEnriquecido },\n    { type: 'image_url', image_url: imageSource }\n  ];\n} else {\n  // Sin imagen: texto plano (más eficiente en tokens)\n  userContent = promptEnriquecido;\n}\n\nconst openaiPayload = {\n  model: 'openai/gpt-4o',\n  temperature: 0.1,\n  response_format: { type: 'json_object' },\n  messages: [\n    { role: 'system', content: systemPrompt },\n    { role: 'user', content: userContent }\n  ]\n};\n\n// Payload fallback para Llama-3 (no soporta vision, usa solo texto)\n// max_tokens explícito para evitar que OpenRouter/Venice exceda su límite (16384)\nconst fallbackPayload = {\n  model: 'meta-llama/llama-3.3-70b-instruct:free',\n  temperature: 0.1,\n  max_tokens: 4096,\n  messages: [\n    { role: 'system', content: systemPrompt },\n    { role: 'user', content: promptEnriquecido }\n  ]\n};\n\nreturn [{\n  json: {\n    patient_id: prepData.patient_id,\n    datos_originales: prepData.datos_originales,\n    rag_chunks_recuperados: matches.length,\n    tiene_imagen: prepData.tiene_imagen,\n    openai_payload: openaiPayload,\n    fallback_payload: fallbackPayload\n  }\n}];"
+      },
+      "id": "node-code-rag-inject", "name": "Inyectar contexto RAG",
+      "type": "n8n-nodes-base.code", "typeVersion": 2,
+      "position": [1080, 300]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://openrouter.ai/api/v1/chat/completions",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            { "name": "HTTP-Referer", "value": "https://coderhouse.com" },
+            { "name": "X-Title", "value": "LES-Diagnostico-N8N" }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ $json.openai_payload }}",
+        "options": { "timeout": 45000 }
+      },
+      "id": "node-openai", "name": "GPT-4o Análisis LES",
+      "type": "n8n-nodes-base.httpRequest", "typeVersion": 4.2,
+      "position": [1300, 300],
+      "continueOnFail": true,
+      "credentials": { "httpHeaderAuth": { "id": "", "name": "OpenRouter Header Auth" } }
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "string": [
+            {
+              "value1": "={{ typeof $json.choices !== 'undefined' ? 'ok' : 'error' }}",
+              "operation": "equal",
+              "value2": "ok"
+            }
+          ]
+        }
+      },
+      "id": "node-if-llm-ok", "name": "¿LLM primario OK?",
+      "type": "n8n-nodes-base.if", "typeVersion": 1,
+      "position": [1520, 300]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://openrouter.ai/api/v1/chat/completions",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            { "name": "HTTP-Referer", "value": "https://coderhouse.com" },
+            { "name": "X-Title", "value": "LES-Diagnostico-Fallback" }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ $('Inyectar contexto RAG').first().json.fallback_payload }}",
+        "options": { "timeout": 60000 }
+      },
+      "id": "node-fallback-llm", "name": "Fallback LLM (Llama-3 free)",
+      "type": "n8n-nodes-base.httpRequest", "typeVersion": 4.2,
+      "position": [1520, 520],
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 5000,
+      "credentials": { "httpHeaderAuth": { "id": "", "name": "OpenRouter Header Auth" } }
+    },
+    {
+      "parameters": {
+        "jsCode": "// ============================================================\n// ETAPA 3: Parsear respuesta del LLM (primario o fallback)\n// ------------------------------------------------------------\n// Entrada: respuesta de GPT-4o o Llama-3 (mismo formato OpenAI)\n// Proceso: extrae JSON del content, detecta si fue fallback,\n//          marca requiere_revision_medica si nivel = ALTO\n// Salida: resultado estructurado con metadata de ejecución\n// ============================================================\nconst llmResponse = $input.first().json;\nconst ragData = $('Inyectar contexto RAG').first().json;\n\n// Detectar si vino del fallback (Llama) o del primario (GPT-4o)\nconst modeloUsado = llmResponse.model || 'desconocido';\nconst esFallback = modeloUsado.includes('llama') || modeloUsado.includes('meta');\n\nlet analisis;\ntry {\n  const content = llmResponse.choices[0].message.content;\n  // Limpiar posible markdown wrapper (algunos modelos añaden ```json)\n  const contentLimpio = content.replace(/^```json\\n?|```$/g, '').trim();\n  analisis = JSON.parse(contentLimpio);\n} catch (e) {\n  analisis = {\n    error: 'Error al parsear respuesta del LLM',\n    raw_content: llmResponse.choices?.[0]?.message?.content || 'sin contenido',\n    parse_error: e.message\n  };\n}\n\nconst nivelProbabilidad = analisis.nivel_probabilidad || 'DESCONOCIDO';\nconst requiereHITL = nivelProbabilidad === 'ALTO';\n\nreturn [{\n  json: {\n    patient_id: ragData.patient_id,\n    timestamp: new Date().toISOString(),\n    requiere_revision_medica: requiereHITL,\n    rag_chunks_recuperados: ragData.rag_chunks_recuperados,\n    tiene_imagen: ragData.tiene_imagen,\n    analisis_les: analisis,\n    metadata: {\n      modelo: modeloUsado,\n      es_fallback: esFallback,\n      tokens_prompt:     llmResponse.usage?.prompt_tokens     ?? null,\n      tokens_completion: llmResponse.usage?.completion_tokens ?? null,\n      tokens_total:      llmResponse.usage?.total_tokens      ?? null,\n      version_workflow: 'v3-hitl-fallback-multimodal'\n    }\n  }\n}];"
+      },
+      "id": "node-code-parse", "name": "Parsear respuesta LLM",
+      "type": "n8n-nodes-base.code", "typeVersion": 2,
+      "position": [1740, 300]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "string": [
+            {
+              "value1": "={{ $json.requiere_revision_medica ? 'si' : 'no' }}",
+              "operation": "equal",
+              "value2": "si"
+            }
+          ]
+        }
+      },
+      "id": "node-if-hitl", "name": "¿Requiere HITL?",
+      "type": "n8n-nodes-base.if", "typeVersion": 1,
+      "position": [1960, 300]
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={\n  \"patient_id\": \"{{ $json.patient_id }}\",\n  \"status\": \"pendiente_revision_medica\",\n  \"mensaje\": \"Alta probabilidad de LES detectada. Caso derivado a revisión por reumatólogo. El resultado definitivo será registrado en el sistema.\",\n  \"diagnostico_preliminar\": {{ JSON.stringify($json.analisis_les) }},\n  \"timestamp\": \"{{ $json.timestamp }}\",\n  \"metadata\": {{ JSON.stringify($json.metadata) }}\n}",
+        "options": {
+          "responseCode": 202,
+          "responseHeaders": {
+            "entries": [{ "name": "Content-Type", "value": "application/json" }]
+          }
+        }
+      },
+      "id": "node-respond-hitl", "name": "Responder (preliminar HITL)",
+      "type": "n8n-nodes-base.respondToWebhook", "typeVersion": 1.1,
+      "position": [2180, 160]
+    },
+    {
+      "parameters": {
+        "resume": "webhook",
+        "options": {}
+      },
+      "id": "node-wait-hitl", "name": "Esperar Aprobación Médica",
+      "type": "n8n-nodes-base.wait", "typeVersion": 1,
+      "position": [2400, 160],
+      "webhookId": "les-hitl-wait-001"
+    },
+    {
+      "parameters": {
+        "assignments": {
+          "assignments": [
+            {
+              "id": "hitl-status",
+              "name": "hitl_decision",
+              "value": "={{ $json.body?.hitl_decision || $json.hitl_decision || $json.body?.decision || $json.decision || 'aprobado' }}",
+              "type": "string"
+            },
+            {
+              "id": "hitl-comentario",
+              "name": "hitl_comentario",
+              "value": "={{ $json.body?.hitl_comentario || $json.hitl_comentario || $json.body?.comentario || $json.comentario || '' }}",
+              "type": "string"
+            },
+            {
+              "id": "hitl-medico",
+              "name": "hitl_medico_id",
+              "value": "={{ $json.body?.hitl_medico_id || $json.hitl_medico_id || $json.body?.medico_id || $json.medico_id || 'no_identificado' }}",
+              "type": "string"
+            },
+            {
+              "id": "hitl-ts",
+              "name": "hitl_timestamp",
+              "value": "={{ new Date().toISOString() }}",
+              "type": "string"
+            }
+          ]
+        },
+        "options": {}
+      },
+      "id": "node-set-hitl-decision", "name": "Registrar Decisión HITL",
+      "type": "n8n-nodes-base.set", "typeVersion": 3.4,
+      "position": [2620, 160]
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ JSON.stringify($json, null, 2) }}",
+        "options": {
+          "responseCode": 200,
+          "responseHeaders": {
+            "entries": [{ "name": "Content-Type", "value": "application/json" }]
+          }
+        }
+      },
+      "id": "node-respond-final", "name": "Responder al Webhook",
+      "type": "n8n-nodes-base.respondToWebhook", "typeVersion": 1.1,
+      "position": [2180, 440]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Preparar SQL log diagnóstico (path no-HITL)\nconst data = $input.first().json;\nconst analisis = data.analisis_les || {};\nconst meta = data.metadata || {};\n\nconst escStr = (v) => (v !== null && v !== undefined) ? String(v).replace(/'/g, \"''\") : '';\nconst boolVal = (v) => v === true ? 'TRUE' : v === false ? 'FALSE' : 'NULL';\nconst intVal = (v) => (v !== null && v !== undefined && !isNaN(Number(v))) ? parseInt(v) : 'NULL';\n\nconst sql = `INSERT INTO les_ejecuciones_diagnostico (\n  patient_id, timestamp_ejecucion, score_total, criterio_entrada_ana,\n  nivel_probabilidad, clasificacion_les, requiere_revision_medica,\n  rag_chunks_recuperados, tiene_imagen, modelo, es_fallback, tokens_total,\n  version_workflow\n) VALUES (\n  '${escStr(data.patient_id)}',\n  '${escStr(data.timestamp)}',\n  ${intVal(analisis.score_total)},\n  ${boolVal(analisis.criterio_entrada_ana)},\n  '${escStr(analisis.nivel_probabilidad || 'DESCONOCIDO')}',\n  ${boolVal(analisis.clasificacion_les)},\n  ${boolVal(data.requiere_revision_medica)},\n  ${intVal(data.rag_chunks_recuperados)},\n  ${boolVal(data.tiene_imagen)},\n  '${escStr(meta.modelo || 'desconocido')}',\n  ${boolVal(meta.es_fallback)},\n  ${intVal(meta.tokens_total)},\n  '${escStr(meta.version_workflow || 'v3-hitl-fallback-multimodal')}'\n)`;\n\nreturn [{ json: { sql } }];"
+      },
+      "id": "node-code-log-diag", "name": "Preparar log diagnóstico",
+      "type": "n8n-nodes-base.code", "typeVersion": 2,
+      "position": [2400, 440]
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "={{ $json.sql }}",
+        "options": {}
+      },
+      "id": "node-pg-log-diag", "name": "Log PostgreSQL Diagnóstico",
+      "type": "n8n-nodes-base.postgres", "typeVersion": 2.4,
+      "position": [2620, 440],
+      "continueOnFail": true,
+      "credentials": { "postgres": { "id": "", "name": "PostgreSQL LES" } }
+    },
+    {
+      "parameters": {
+        "jsCode": "// Preparar SQL log diagnóstico (path HITL — combina datos pre y post Wait)\nconst hitlData = $input.first().json;\nconst parsedData = $('Parsear respuesta LLM').first().json;\nconst analisis = parsedData.analisis_les || {};\nconst meta = parsedData.metadata || {};\n\nconst escStr = (v) => (v !== null && v !== undefined) ? String(v).replace(/'/g, \"''\") : '';\nconst boolVal = (v) => v === true ? 'TRUE' : v === false ? 'FALSE' : 'NULL';\nconst intVal = (v) => (v !== null && v !== undefined && !isNaN(Number(v))) ? parseInt(v) : 'NULL';\nconst tsOrNull = (v) => v ? `'${escStr(v)}'` : 'NULL';\n\nconst sql = `INSERT INTO les_ejecuciones_diagnostico (\n  patient_id, timestamp_ejecucion, score_total, criterio_entrada_ana,\n  nivel_probabilidad, clasificacion_les, requiere_revision_medica,\n  rag_chunks_recuperados, tiene_imagen, modelo, es_fallback, tokens_total,\n  hitl_decision, hitl_comentario, hitl_medico_id, hitl_timestamp,\n  version_workflow\n) VALUES (\n  '${escStr(parsedData.patient_id)}',\n  '${escStr(parsedData.timestamp)}',\n  ${intVal(analisis.score_total)},\n  ${boolVal(analisis.criterio_entrada_ana)},\n  '${escStr(analisis.nivel_probabilidad || 'DESCONOCIDO')}',\n  ${boolVal(analisis.clasificacion_les)},\n  TRUE,\n  ${intVal(parsedData.rag_chunks_recuperados)},\n  ${boolVal(parsedData.tiene_imagen)},\n  '${escStr(meta.modelo || 'desconocido')}',\n  ${boolVal(meta.es_fallback)},\n  ${intVal(meta.tokens_total)},\n  '${escStr(hitlData.hitl_decision || 'CONFIRMADO')}',\n  '${escStr(hitlData.hitl_comentario || '')}',\n  '${escStr(hitlData.hitl_medico_id || '')}',\n  ${tsOrNull(hitlData.hitl_timestamp)},\n  '${escStr(meta.version_workflow || 'v3-hitl-fallback-multimodal')}'\n)`;\n\nreturn [{ json: { sql } }];"
+      },
+      "id": "node-code-log-hitl", "name": "Preparar log HITL",
+      "type": "n8n-nodes-base.code", "typeVersion": 2,
+      "position": [2840, 160]
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "={{ $json.sql }}",
+        "options": {}
+      },
+      "id": "node-pg-log-hitl", "name": "Log PostgreSQL HITL",
+      "type": "n8n-nodes-base.postgres", "typeVersion": 2.4,
+      "position": [3060, 160],
+      "continueOnFail": true,
+      "credentials": { "postgres": { "id": "", "name": "PostgreSQL LES" } }
+    }
+  ],
+  "connections": {
+    "Webhook Entrada": {
+      "main": [[{ "node": "Preparar prompt clínico", "type": "main", "index": 0 }]]
+    },
+    "Preparar prompt clínico": {
+      "main": [[{ "node": "Jina Embed Query RAG", "type": "main", "index": 0 }]]
+    },
+    "Jina Embed Query RAG": {
+      "main": [[{ "node": "Pinecone Query RAG", "type": "main", "index": 0 }]]
+    },
+    "Pinecone Query RAG": {
+      "main": [[{ "node": "Inyectar contexto RAG", "type": "main", "index": 0 }]]
+    },
+    "Inyectar contexto RAG": {
+      "main": [[{ "node": "GPT-4o Análisis LES", "type": "main", "index": 0 }]]
+    },
+    "GPT-4o Análisis LES": {
+      "main": [[{ "node": "¿LLM primario OK?", "type": "main", "index": 0 }]]
+    },
+    "¿LLM primario OK?": {
+      "main": [
+        [{ "node": "Parsear respuesta LLM", "type": "main", "index": 0 }],
+        [{ "node": "Fallback LLM (Llama-3 free)", "type": "main", "index": 0 }]
+      ]
+    },
+    "Fallback LLM (Llama-3 free)": {
+      "main": [[{ "node": "Parsear respuesta LLM", "type": "main", "index": 0 }]]
+    },
+    "Parsear respuesta LLM": {
+      "main": [[{ "node": "¿Requiere HITL?", "type": "main", "index": 0 }]]
+    },
+    "¿Requiere HITL?": {
+      "main": [
+        [{ "node": "Responder (preliminar HITL)", "type": "main", "index": 0 }],
+        [{ "node": "Responder al Webhook", "type": "main", "index": 0 }]
+      ]
+    },
+    "Responder (preliminar HITL)": {
+      "main": [[{ "node": "Esperar Aprobación Médica", "type": "main", "index": 0 }]]
+    },
+    "Esperar Aprobación Médica": {
+      "main": [[{ "node": "Registrar Decisión HITL", "type": "main", "index": 0 }]]
+    },
+    "Responder al Webhook": {
+      "main": [[{ "node": "Preparar log diagnóstico", "type": "main", "index": 0 }]]
+    },
+    "Preparar log diagnóstico": {
+      "main": [[{ "node": "Log PostgreSQL Diagnóstico", "type": "main", "index": 0 }]]
+    },
+    "Registrar Decisión HITL": {
+      "main": [[{ "node": "Preparar log HITL", "type": "main", "index": 0 }]]
+    },
+    "Preparar log HITL": {
+      "main": [[{ "node": "Log PostgreSQL HITL", "type": "main", "index": 0 }]]
+    }
+  },
+  "active": false,
+  "settings": { "executionOrder": "v1" },
+  "meta": { "templateCredsSetupCompleted": false },
+  "pinData": {}
+}
